@@ -29,13 +29,22 @@ ARTEX is self-hosted. The primary deployment method is Docker Compose, which bui
 ```bash
 git clone https://github.com/cos7/ARTEX-claude-bughunter.git
 cd ARTEX-claude-bughunter
-cp .env.example .env
+[ -f .env ] || cp .env.example .env   # keeps an existing .env
 ```
 
 Edit `.env` and set the required secrets:
 
 - `POSTGRES_PASSWORD`: Choose a strong database password.
-- `ARTEX_RUNNER_TOKEN`: Required shared secret between the panel and `artex-runner` (generate one with `openssl rand -hex 32`). Compose refuses to start if this is empty.
+- `ARTEX_RUNNER_TOKEN`: Required shared secret between the panel and `artex-runner`. It is empty in `.env.example` on purpose, so each installation gets its own value: paste what `openssl rand -hex 32` prints after `ARTEX_RUNNER_TOKEN=`. Compose refuses to start if this is empty, and it runs no command it finds in `.env`, so `ARTEX_RUNNER_TOKEN=$(openssl rand -hex 32)` is refused too.
+
+In PowerShell, where `cp` and `openssl` may be missing:
+
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }   # keeps an existing .env
+$b = New-Object byte[] 32
+[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+-join ($b | ForEach-Object { $_.ToString('x2') })   # paste the output after ARTEX_RUNNER_TOKEN=
+```
 
 > Do **not** put `CLAUDE_CODE_OAUTH_TOKEN` in `.env`. Subscription tokens are stored exclusively inside encrypted LLM profiles in the web UI; any environment variable with that name is ignored and scrubbed at startup.
 
@@ -183,6 +192,10 @@ Back up three items together (see [docs/OPS.md](docs/OPS.md) for full operationa
 ---
 
 ## Troubleshooting
+
+### `required variable ARTEX_RUNNER_TOKEN is missing a value`
+
+Compose stops before it builds or starts anything because `.env` is missing or its `ARTEX_RUNNER_TOKEN=` line is empty. `.env.example` ships no token, and only `install.sh` and `update.sh` generate one. Run Compose from the checkout, create `.env` if it does not exist, and set the token as shown in [Option 1](#1-clone-and-configure-env), which also has the PowerShell commands. If `.env` holds a token and the message stays, the shell has an empty `ARTEX_RUNNER_TOKEN` of its own, which Compose reads before `.env`: remove it with `unset ARTEX_RUNNER_TOKEN`, or `Remove-Item Env:ARTEX_RUNNER_TOKEN` in PowerShell.
 
 ### `http://localhost:8787` does not respond
 

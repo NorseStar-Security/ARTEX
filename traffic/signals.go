@@ -101,6 +101,23 @@ func (t *Traffic) Signals(ctx context.Context, host string, limit int) (SignalRe
 // per (host, scope, latest rowid+count), and returns partial results if ctx
 // expires mid-scan.
 func (t *Traffic) SignalsWithOptions(ctx context.Context, opts SignalOptions) (SignalReport, error) {
+	return t.signalsWithOptions(ctx, opts, nil, false)
+}
+
+// SignalsForTasks is SignalsWithOptions restricted to exchanges captured by
+// taskIDs.
+func (t *Traffic) SignalsForTasks(ctx context.Context, opts SignalOptions, taskIDs []int64) (SignalReport, error) {
+	return t.signalsWithOptions(ctx, opts, taskIDs, false)
+}
+
+// SignalsForTaskWithUnowned restricts signals to taskIDs plus exchanges with no
+// task attribution, for the planner's declared-scope feed. Agent traffic tools
+// use SignalsForTasks so unowned captures stay hidden there.
+func (t *Traffic) SignalsForTaskWithUnowned(ctx context.Context, opts SignalOptions, taskIDs []int64) (SignalReport, error) {
+	return t.signalsWithOptions(ctx, opts, taskIDs, true)
+}
+
+func (t *Traffic) signalsWithOptions(ctx context.Context, opts SignalOptions, taskIDs []int64, includeUnowned bool) (SignalReport, error) {
 	if strings.TrimSpace(opts.Host) == "" {
 		return SignalReport{}, errors.New("host is required: pass a bare host, host:port, or URL")
 	}
@@ -123,11 +140,24 @@ func (t *Traffic) SignalsWithOptions(ctx context.Context, opts SignalOptions) (S
 	includeSub := opts.IncludeSubdomains && net.ParseIP(hostName) == nil && port == ""
 
 	whereSQL, whereArgs := buildSignalWhere(hostName, port, includeSub)
+	if cond, taskArgs := taskFilterSQL("e.task_id", taskIDs); cond != "" {
+		if includeUnowned {
+			cond = " AND (" + strings.TrimPrefix(cond, " AND ") + " OR e.task_id = '')"
+		}
+		whereSQL += cond
+		whereArgs = append(whereArgs, taskArgs...)
+	}
 	displayHost := hostName
 	if port != "" {
 		displayHost = net.JoinHostPort(hostName, port)
 	}
 	cacheKey := displayHost + "|" + fmt.Sprintf("%v", includeSub)
+	if len(taskIDs) > 0 {
+		cacheKey += "|tasks:" + fmt.Sprint(taskIDs)
+	}
+	if includeUnowned {
+		cacheKey += "|unowned"
+	}
 
 	t.sigCacheMu.Lock()
 	cacheGen := t.sigCacheGen
@@ -163,7 +193,7 @@ WHERE ` + whereSQL + ` ORDER BY e.ts DESC, e.rowid DESC LIMIT ?`
 	byKey := make(map[string]*signalAcc)
 	record := func(sig PassiveSignal) {
 		sig.Template = sanitizeSignalTemplate(sig.Template)
-		sig.Detail = redactSignalText(cleanSignalDetail(sig.Detail))
+		sig.Detail = cleanSignalDetail(redactSignalText(sig.Detail))
 		sig.Key = sig.Kind + "|" + sig.Host + "|" + sig.Method + "|" + sig.Template + "|" + sig.Param + "|" + sig.Context
 		if acc := byKey[sig.Key]; acc != nil {
 			acc.sig.Count++
@@ -474,19 +504,27 @@ func severityRank(sev string) int {
 }
 
 func cleanSignalDetail(s string) string {
+	return cleanSignalDetailLimit(s, signalMaxDetailLen)
+}
+
+func cleanSignalDetailLimit(s string, maxLen int) string {
 	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " "))
-	if len(s) > signalMaxDetailLen {
-		s = truncateUTF8([]byte(s), signalMaxDetailLen)
+	if maxLen > 0 && len(s) > maxLen {
+		s = truncateUTF8([]byte(s), maxLen)
 	}
 	return s
 }
 
 var (
-	reSigNumeric   = regexp.MustCompile(`^\d+$`)
-	reSigUUID      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	reSigHex       = regexp.MustCompile(`^[0-9a-fA-F]{16,}$`)
-	reSigBase64URL = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
-	reSigExtraKeys = []*regexp.Regexp{
+	reSigNumeric           = regexp.MustCompile(`^\d+$`)
+	reSigUUID              = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	reSigHex               = regexp.MustCompile(`^[0-9a-fA-F]{16,}$`)
+	reSigBase64URL         = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	reSigReadableKebabPart = regexp.MustCompile(`^[a-z]{2,}[0-9]{0,4}$`)
+	reSigReadableVersion   = regexp.MustCompile(`^v[0-9]{1,2}$`)
+	reSigUpperSnakeWord    = regexp.MustCompile(`^[A-Z]{2,}$`)
+	reSigCamelIdentifier   = regexp.MustCompile(`^(?:[a-z]{2,})?(?:[A-Z][a-z]{2,}){2,}$`)
+	reSigExtraKeys         = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\b(?:sk|pk|rk)_(?:live|test)_[0-9A-Za-z_-]{8,}\b`),
 		regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}\b`),
 		regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{12,}\b`),
@@ -495,8 +533,11 @@ var (
 		regexp.MustCompile(`\bhf_[A-Za-z0-9]{16,}\b`),
 		regexp.MustCompile(`(?i)\b(?:bearer|basic)[\s+:_-]+[A-Za-z0-9._~+/=-]{6,}`),
 	}
-	reSigJWTInline = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*\b`)
-	reSigKVRedact  = regexp.MustCompile(`(?i)\b(password|passwd|pwd|secret|api_?key|access_?key|auth_?token|refresh_?token|access_?token|session_?id|token|credential)=([^\s&;|,"')]+)`)
+	reSigJWTInline   = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*\b`)
+	reSigJWTInlineCI = regexp.MustCompile(`(?i)\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	reSigKVRedact    = regexp.MustCompile(`(?i)\b(password|passwd|pwd|secret|api_?key|access_?key|auth_?token|refresh_?token|access_?token|session(?:_?id)?|token|credential|cookie|jwt|csrf(?:_?token)?|xsrf(?:_?token)?)=([^\s&;|,"')]+)`)
+	reSigQuotedKV    = regexp.MustCompile(`(?i)\b(password|passwd|pwd|secret|api_?key|access_?key|auth_?token|refresh_?token|access_?token|session(?:_?id)?|token|credential|cookie|jwt|csrf(?:_?token)?|xsrf(?:_?token)?)\s*[:=]\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')`)
+	reSigJSONField   = regexp.MustCompile(`(?i)"([a-z0-9_-]*(?:password|passwd|pwd|secret|api_?key|access_?key|auth_?token|refresh_?token|access_?token|session(?:_?id)?|token|credential|authorization|cookie|jwt|csrf|xsrf)[a-z0-9_-]*)"\s*:\s*"(?:[^"\\]|\\.)*"`)
 )
 
 var sensitiveSegmentKeywords = []string{
@@ -522,6 +563,18 @@ var benignSubRouteActions = map[string]bool{
 	"info": true, "rotate": true, "issue": true, "exchange": true,
 	"introspect": true, "check": true, "confirm": true, "password": true,
 	"request": true, "complete": true, "submit": true, "cancel": true,
+	"export": true, "search": true, "upload": true, "download": true,
+	"forgot": true, "change": true, "update": true, "account": true,
+	"google": true, "github": true, "microsoft": true, "apple": true,
+	"okta": true, "oidc": true, "saml": true, "oauth": true,
+	"accept": true, "decline": true, "manager": true, "health": true,
+	"summary": true, "count": true, "schema": true, "types": true,
+	"all": true, "edit": true, "view": true, "settings": true,
+	"config": true, "profile": true, "help": true, "login": true,
+	"logout": true, "register": true, "signup": true, "start": true,
+	"finish": true, "send": true, "resend": true, "email": true,
+	"phone": true, "sms": true, "totp": true, "mfa": true,
+	"sso": true, "webhook": true, "webhooks": true,
 }
 
 func normalizeSegmentLabel(s string) string {
@@ -596,8 +649,128 @@ func looksLikeSecretKVSegment(s string) bool {
 	return false
 }
 
+var sensitiveRouteSegmentWords = map[string]bool{
+	"secret": true, "secrets": true,
+	"token": true, "tokens": true,
+	"cookie": true, "cookies": true,
+	"passwd": true, "password": true, "passwords": true,
+	"credential": true, "credentials": true, "cred": true, "creds": true,
+	"apikey": true, "apikeys": true,
+	"private": true,
+	"bearer":  true,
+	"jwt":     true,
+	"session": true, "sessions": true,
+	"sig": true, "signature": true, "signatures": true,
+	"nonce": true, "nonces": true,
+	"csrf": true, "xsrf": true,
+}
+
+var sensitiveKeyPairWords = map[string]bool{
+	"secret": true, "val": true, "value": true,
+	"token": true, "priv": true, "private": true,
+	"api": true, "access": true, "auth": true, "oauth": true,
+}
+
+func splitSegmentWords(s string) []string {
+	var words []string
+	for _, chunk := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == '_' || r == '-'
+	}) {
+		if chunk == "" {
+			continue
+		}
+		start := 0
+		for i := 1; i < len(chunk); i++ {
+			prev := chunk[i-1]
+			cur := chunk[i]
+			prevLowerOrDigit := (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
+			curUpper := cur >= 'A' && cur <= 'Z'
+			prevUpper := prev >= 'A' && prev <= 'Z'
+			nextLower := i+1 < len(chunk) && chunk[i+1] >= 'a' && chunk[i+1] <= 'z'
+			if (prevLowerOrDigit && curUpper) || (prevUpper && curUpper && nextLower) {
+				words = append(words, strings.ToLower(chunk[start:i]))
+				start = i
+			}
+		}
+		words = append(words, strings.ToLower(chunk[start:]))
+	}
+	return words
+}
+
+func segmentContainsSensitiveWord(s string) bool {
+	words := splitSegmentWords(s)
+	if len(words) == 0 {
+		return false
+	}
+	hasKey := false
+	hasKeyPair := false
+	for _, w := range words {
+		if sensitiveRouteSegmentWords[w] {
+			return true
+		}
+		if w == "key" || w == "keys" {
+			hasKey = true
+		}
+		if sensitiveKeyPairWords[w] {
+			hasKeyPair = true
+		}
+	}
+	return hasKey && hasKeyPair
+}
+
+func looksLikeReadableRouteSegment(s string) bool {
+	if segmentContainsSensitiveWord(s) {
+		return false
+	}
+	if reSigCamelIdentifier.MatchString(s) {
+		return true
+	}
+	if strings.Contains(s, "_") && !strings.ContainsAny(s, "-.=+~") {
+		parts := strings.Split(s, "_")
+		if len(parts) >= 2 {
+			allUpperWords := true
+			for _, p := range parts {
+				if !reSigUpperSnakeWord.MatchString(p) {
+					allUpperWords = false
+					break
+				}
+			}
+			if allUpperWords {
+				return true
+			}
+		}
+	}
+	if strings.ContainsAny(s, "-_") && !strings.ContainsAny(s, ".=+~") {
+		var sep string
+		switch {
+		case strings.Contains(s, "-") && !strings.Contains(s, "_"):
+			sep = "-"
+		case strings.Contains(s, "_") && !strings.Contains(s, "-"):
+			sep = "_"
+		default:
+			return false
+		}
+		parts := strings.Split(s, sep)
+		if len(parts) >= 2 {
+			hasAlphaWord := false
+			for _, p := range parts {
+				if !reSigReadableKebabPart.MatchString(p) && !reSigReadableVersion.MatchString(p) {
+					return false
+				}
+				if len(p) >= 4 && !strings.ContainsAny(p, "0123456789") {
+					hasAlphaWord = true
+				}
+			}
+			if hasAlphaWord {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func looksLikeOpaqueTokenSegment(s string) bool {
-	if len(s) < 16 {
+	if len(s) < 16 || looksLikeReadableRouteSegment(s) {
 		return false
 	}
 	var hasLower, hasUpper, hasDigit, hasBase64Mark bool
@@ -750,8 +923,13 @@ func redactSignalText(s string) string {
 	for _, re := range reSigExtraKeys {
 		s = re.ReplaceAllString(s, "[REDACTED]")
 	}
+	s = reSigJSONField.ReplaceAllString(s, `"$1":"[REDACTED]"`)
+	s = reSigQuotedKV.ReplaceAllString(s, "$1=[REDACTED]")
 	if strings.Contains(s, "eyJ") {
 		s = reSigJWTInline.ReplaceAllString(s, "[REDACTED]")
+	}
+	if containsASCIIFold(s, "eyj") {
+		s = reSigJWTInlineCI.ReplaceAllString(s, "[REDACTED]")
 	}
 	if strings.Contains(s, "=") {
 		s = reSigKVRedact.ReplaceAllString(s, "$1=[REDACTED]")
@@ -1368,13 +1546,14 @@ func detectReflectedParams(id, method, tmpl, mime string, params []paramPair, re
 	}
 }
 
-func (t *Traffic) signalsTool() actool.CoreTool {
+func (t *Traffic) signalsTool(scope TaskScope) actool.CoreTool {
 	return actool.Build(actool.Spec{
 		Name: "traffic_signals",
 		Description: "Run deterministic passive vulnerability detectors over already-recorded HTTP traffic for a host. " +
 			"Surfaces deduplicated high-signal leads (reflected parameters and context, SQL/template/stack-trace error disclosures, " +
 			"served JS source maps, CORS with credentials misconfigurations, accepted/issued weak JWTs, missing session cookie flags, " +
-			"redacted secret leaks, and access gaps: routes refused to one identity that other recorded identities never requested, " +
+			"redacted secret leaks, causal dirty-state mutations, timing anomalies, passive proxy-stack topology, and access gaps: " +
+			"routes refused to one identity that other recorded identities never requested, " +
 			"object routes answered to a single identity) with sample exchange IDs for direct inspection via traffic_get. " +
 			"Read-only: sends no network requests and never exposes cookie, JWT, or secret values.",
 		Schema: map[string]any{
@@ -1399,14 +1578,24 @@ func (t *Traffic) signalsTool() actool.CoreTool {
 			if err := json.Unmarshal(in, &args); err != nil {
 				return actool.Errorf("decode arguments: " + err.Error()), nil
 			}
-			rep, err := t.SignalsWithOptions(ctx, SignalOptions{
-				Host:              args.Host,
-				IncludeSubdomains: args.IncludeSubdomains,
-				Limit:             args.Limit,
-			})
+			taskIDs, err := t.scopeTaskIDs(scope, ctx)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			rep, err := t.SignalsForTasks(ctx, SignalOptions{
+				Host:              args.Host,
+				IncludeSubdomains: args.IncludeSubdomains,
+				Limit:             args.Limit,
+			}, taskIDs)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			hostName, port, err := normalizeSearchHost(args.Host)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			includeSub := args.IncludeSubdomains && net.ParseIP(hostName) == nil && port == ""
+			rep = mergeCausalSignalReport(rep, t.causalSignalsForSignalTool(taskIDs, hostName, port, includeSub), args.Limit)
 			if len(rep.Signals) == 0 {
 				return actool.Text(fmt.Sprintf("No passive signals detected in recorded traffic for host %s (%d exchange(s) scanned).", rep.Host, rep.Scanned)), nil
 			}
