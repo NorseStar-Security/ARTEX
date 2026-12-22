@@ -13,7 +13,7 @@ The Go `claude-oauth` provider (`agent/claude_bridge*.go`) spawns `node dist/mai
 At startup, the sidecar emits a single `ready` frame on `stdout`:
 
 ```json
-{"type":"ready","protocol":4,"sdk_version":"0.3.337"}
+{"type":"ready","protocol":4,"sdk_version":"0.3.354"}
 ```
 
 The Go host checks `protocol` and refuses to run against any other version. When `stdin` reaches EOF, the sidecar closes all active sessions, cleans up temporary directories, and exits—ensuring an unexpected host crash never leaves orphaned Claude Code CLI processes running.

@@ -11,7 +11,7 @@ export const MODEL_PREFIX = `mcp__${SERVER_NAME}__`;
  * (which already removes them): if a future CLI ignored or reinterpreted the
  * empty tool list, the model must still not get a shell, file access or web
  * access of its own. Copied from BUILTIN_TOOL_NAMES of the pinned SDK
- * (0.3.337), plus its LEGACY_TOOL_NAME_ALIASES; a test fails when the SDK lists
+ * (0.3.354), plus its LEGACY_TOOL_NAME_ALIASES; a test fails when the SDK lists
  * a tool this list lacks, so an SDK upgrade has to revisit it.
  */
 export const CLI_BUILTIN_TOOLS: readonly string[] = [

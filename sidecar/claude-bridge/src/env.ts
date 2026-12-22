@@ -60,7 +60,7 @@ const HOST_PREFIX = /^ARTEX_/;
  * DISABLE_AUTO_COMPACT stops the CLI from summarizing a history the host owns.
  *
  * The last two keep a refused turn (stop_reason "refusal") the host's to
- * handle (design doc 7.1). In the CLI bundled with SDK 0.3.337 a refusal
+ * handle (design doc 7.1). In the CLI bundled with SDK 0.3.354 a refusal
  * otherwise sets off turns nobody asked for: the refusal fallback (retry on
  * another model and swap the session model, announced as
  * model_refusal_fallback) is on unless CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK is
