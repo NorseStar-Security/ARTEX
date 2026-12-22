@@ -108,7 +108,7 @@ cd ARTEX-claude-bughunter
 
 Select **`1) All-Docker install`**, then grab your setup token with `docker compose logs artex | grep -i "setup token"` and visit `http://localhost:8787`.
 
-*(On Windows or macOS with Docker Desktop, use [Option 1](#3-build-and-start-on-docker-desktop-windows-and-macos) instead so `docker-compose.desktop.yml` is applied.)*
+*(On macOS with Docker Desktop, use [Option 1](#3-build-and-start-on-docker-desktop-windows-and-macos) instead so `docker-compose.desktop.yml` is applied. On Windows, `./install.sh` in Git Bash applies it itself by setting `COMPOSE_FILE` in `.env`, unless `./keys` already holds keys from a bind-mount deployment.)*
 
 ---
 
@@ -179,6 +179,8 @@ docker compose --profile build-only build artex-worker artex-egress-proxy
 docker compose up -d
 ```
 
+Changing `ARTEX_LANDLOCK` replaces a task's worker only at that task's next command; see the [Landlock upgrade steps](docs/LANDLOCK.md#upgrading) to enforce it immediately.
+
 Source builds: re-run `npm ci && npm run build` in `sidecar/claude-bridge` after pulling, then rebuild the binary.
 
 ### Backups
@@ -223,13 +225,19 @@ docker compose --profile build-only build artex-worker artex-egress-proxy
 
 ### SELinux denies access to `./data`, `./keys`, or `./skills`
 
-On Fedora, RHEL, Rocky, or AlmaLinux with SELinux enforcing, layer the SELinux overlay so bind mounts receive private `:Z` labels:
+On Fedora, RHEL, Rocky, or AlmaLinux with SELinux enforcing, layer the SELinux overlay, which gives `./data` and `./keys` private `:Z` labels and `./skills` a shared `:z` label (sandbox workers read it too):
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.selinux.yml up -d
 ```
 
-Never replace `:Z` with shared `:z` labels, which would allow other containers on the host to read `keys/secret.key`.
+Never use `:z` on `./data` or `./keys`, which would allow other containers on the host to read `keys/secret.key`, and keep secrets out of `./skills`.
+
+If workers still cannot read a skill (one created in the panel, or moved in with `mv` or `cp -a`), relabel the tree on the host:
+
+```bash
+sudo chcon -R -H -t container_file_t -l s0 ./skills
+```
 
 ### `docker buildx version` fails
 

@@ -16,6 +16,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 )
@@ -455,6 +456,29 @@ func TestClaudeOAuthProfileEndsFailoverChain(t *testing.T) {
 	}
 	if s.poolChain(sub, &scriptedLLMProvider{}, agent.Config{Format: agent.FormatClaudeOAuth}) != nil {
 		t.Fatal("a subscription head must not get a failover pool")
+	}
+}
+
+// The reload path builds its pool from a snapshot instead of the DB.
+func TestReloadedPoolEndsAtClaudeOAuth(t *testing.T) {
+	s := &Server{m: &Manager{}}
+	sub := &db.LLMProfile{ID: 1, Name: "sub", Format: "claude-oauth", Model: "m"}
+	paid := &db.LLMProfile{ID: 2, Name: "paid", Format: "anthropic", Model: "m", APIKey: "k"}
+	tail := &db.LLMProfile{ID: 3, Name: "tail", Format: "anthropic", Model: "m", APIKey: "k"}
+	head := &scriptedLLMProvider{}
+
+	next := map[int64]*provEntry{}
+	got := s.poolForActive(sub, head, agent.Config{Format: agent.FormatClaudeOAuth}, []*db.LLMProfile{sub, paid}, next)
+	if got != llm.Provider(head) || len(next) != 0 {
+		t.Fatalf("subscription head got %T with %d fallbacks", got, len(next))
+	}
+
+	pool, ok := s.poolForActive(paid, head, agent.Config{Format: llm.FormatAnthropic}, []*db.LLMProfile{paid, sub, tail}, next).(*llmpool.Pool)
+	if !ok {
+		t.Fatal("a paid head with fallbacks should get a pool")
+	}
+	if m := pool.Members(); len(m) != 2 || m[1].ID != sub.ID || next[tail.ID] != nil {
+		t.Fatalf("chain must end at the subscription: %d members", len(m))
 	}
 }
 
