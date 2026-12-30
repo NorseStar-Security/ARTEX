@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -122,7 +123,8 @@ func TestClaudeBridgeRefusalSwitchesInPlace(t *testing.T) {
 			if len(rb) != 1 || !strings.Contains(attrOf(rb[0], "reason"), "refusal fallback") || !strings.Contains(attrOf(rb[0], "reason"), "category cyber") {
 				t.Fatalf("rebuild log %+v", rb)
 			}
-			closed := bridgeLogs(logs, "[claude-bridge] session closed")
+			// The previous subtest's sidecar may still log its own close here.
+			closed := slices.DeleteFunc(bridgeLogs(logs, "[claude-bridge] session closed"), func(r slog.Record) bool { return attrOf(r, "key") != key })
 			if len(closed) != 1 || attrOf(closed[0], "reason") != "turn failed: refusal" || attrOf(closed[0], "demoted") != "false" || attrOf(closed[0], "model") != "opus" {
 				t.Fatalf("close log of the refused session %+v", closed)
 			}
