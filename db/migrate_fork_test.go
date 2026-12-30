@@ -30,7 +30,7 @@ func readForkApplied(t *testing.T, d *DB) []appliedMigration {
 
 // The fork track is numbered on its own, from 1, with no gap.
 func TestForkMigrationsContiguous(t *testing.T) {
-	ms, err := loadMigrations(forkMigrationsFS())
+	ms, err := loadForkMigrations(forkMigrationsFS())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func TestForkMigrationsContiguous(t *testing.T) {
 // of them in schema_migrations; a second Open changes nothing.
 func TestForkMigrationsApplyOnFreshDatabase(t *testing.T) {
 	dsn := scratchDSN(t, "forkfresh")
-	want, err := loadMigrations(forkMigrationsFS())
+	want, err := loadForkMigrations(forkMigrationsFS())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestForkMigrationsApplyOnFreshDatabase(t *testing.T) {
 // migrations after them are applied, and upstream's own 0030 and 0031 run.
 func TestForkMigrationsAdoptLegacyRows(t *testing.T) {
 	dsn := scratchDSN(t, "forklegacy")
-	ms, err := loadMigrations(forkMigrationsFS())
+	ms, err := loadForkMigrations(forkMigrationsFS())
 	if err != nil {
 		t.Fatal(err)
 	}

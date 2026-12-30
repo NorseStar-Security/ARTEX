@@ -44,7 +44,7 @@ func (c *recordingSandboxClient) Exec(context.Context, string, sandbox.ExecReque
 func (c *recordingSandboxClient) CancelExec(context.Context, string, string) error { return nil }
 
 func (c *recordingSandboxClient) Kill(context.Context, string) (sandbox.KillResponse, error) {
-	return sandbox.KillResponse{}, nil
+	return sandbox.KillResponse{Killed: true}, nil
 }
 
 func (c *recordingSandboxClient) DeleteIfCurrent(ctx context.Context, id, generation string) (sandbox.DeleteResponse, error) {
@@ -187,6 +187,7 @@ func TestReapStaleSandboxesRechecksBeforeEachDeleteAndSkipsRetest(t *testing.T) 
 }
 
 func TestFinishTaskChatReapsAlreadyTerminalTask(t *testing.T) {
+	t.Parallel()
 	doneTask := newTestTaskHandle("25", "done")
 	m := &Manager{
 		tasks: map[string]*Task{"25": doneTask},
@@ -383,6 +384,7 @@ func TestReapSandboxHoldsTaskLockDuringDelete(t *testing.T) {
 }
 
 func TestSandboxLockCoversUnloadedTaskIDs(t *testing.T) {
+	t.Parallel()
 	m := &Manager{tasks: map[string]*Task{}}
 	s := &Server{m: m}
 	unlock := s.lockTaskSandbox("77")
@@ -506,7 +508,7 @@ func TestFailedResumeDoesNotResetPausedSandboxGrace(t *testing.T) {
 	s.engine.settling.Store("31", true)
 	t.Cleanup(func() { s.engine.settling.Delete("31") })
 
-	if _, err := s.admitTaskWhen(task, "resume", true, false); err == nil {
+	if _, err := s.admitTaskWhen(task, "resume", true, false, false); err == nil {
 		t.Fatal("expected settling admission to be rejected")
 	}
 	got, ok := s.pausedSandboxSeen.Load("31")
@@ -519,6 +521,7 @@ func TestFailedResumeDoesNotResetPausedSandboxGrace(t *testing.T) {
 }
 
 func TestStartStaleSandboxReapWithoutCancellableContextDoesOneSweep(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		ctx  context.Context
@@ -594,6 +597,7 @@ func TestStartStaleSandboxReapRunsPeriodically(t *testing.T) {
 }
 
 func TestReleaseFinishedTaskSandboxNoopInOffMode(t *testing.T) {
+	t.Parallel()
 	doneTask := newTestTaskHandle("30", "done")
 	m := &Manager{tasks: map[string]*Task{"30": doneTask}}
 	client := &recordingSandboxClient{}
@@ -614,6 +618,7 @@ func TestReleaseFinishedTaskSandboxNoopInOffMode(t *testing.T) {
 }
 
 func TestIdleReapDoesNotBlockScheduler(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"resume", "pause", "resume_planning"} {
 		t.Run(action, func(t *testing.T) {
 			task := newTestTaskHandle("1", "done")
@@ -693,6 +698,7 @@ func TestPausedSandboxGraceEnv(t *testing.T) {
 }
 
 func TestIdleReapUploadResetsGraceOnlyOnSuccess(t *testing.T) {
+	t.Parallel()
 	m := &Manager{dir: t.TempDir(), active: "7", tasks: map[string]*Task{"7": newTestTaskHandle("7", "paused")}}
 	s := &Server{m: m, engine: NewEngine(m)}
 	old := time.Now().Add(-time.Hour)

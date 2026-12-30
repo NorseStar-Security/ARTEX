@@ -6,7 +6,7 @@ ARTEX is self-hosted. The primary deployment method is Docker Compose, which bui
 
 | Method | Requirements | Best For |
 | --- | --- | --- |
-| **Docker Compose (Manual)** | Docker Engine 24+ or Docker Desktop, Compose v2, Buildx | Linux, Windows, and macOS deployments with full control over overlays |
+| **Docker Compose (Manual)** | Docker Engine 28+ or Docker Desktop, Compose v2, Buildx | Linux, Windows, and macOS deployments with full control over overlays |
 | **Interactive Script (`./install.sh`)** | Native Linux with Docker + Compose v2 | Quick guided setup on a Linux host |
 | **Source Build** | Go 1.26+, Node.js 22+, PostgreSQL 16, Linux started as root (the sidecar's `npm ci` installs the Claude Code binary for `claude-oauth`) | Development or environments where the control panel runs outside Docker |
 
@@ -14,8 +14,8 @@ ARTEX is self-hosted. The primary deployment method is Docker Compose, which bui
 
 ## Requirements
 
-- **Container engine**: Docker Engine 24+ with the **Compose v2** and **Buildx** plugins (Docker Desktop on Windows and macOS bundles both). Builds fail with `failed to parse platform` if Buildx is missing.
-  - *Rootless Podman*: Supported when its Docker-compatible Unix socket is reachable. `artex-runner` always connects to `/var/run/docker.sock` inside its container, mapped from `ARTEX_DOCKER_SOCK` on the host (`install.sh` and `update.sh` detect rootless Podman via `podman info` and record the path in `.env`). Task networking, cgroup limits, and port publishing under rootless Podman remain experimental.
+- **Container engine**: Docker Engine 28+ with the **Compose v2** and **Buildx** plugins (Docker Desktop on Windows and macOS bundles both). Builds fail with `failed to parse platform` if Buildx is missing.
+  - *Rootless Podman*: Supported when its Docker-compatible Unix socket is reachable. `artex-runner` always connects to `/var/run/docker.sock` inside its container, mapped from `ARTEX_DOCKER_SOCK` on the host (`install.sh` and `update.sh` detect rootless Podman via `podman info` and record the path in `.env`). Task networking, cgroup limits, port publishing, and workspace ownership under rootless Podman remain experimental.
 - **Database**: PostgreSQL 16 (started automatically in Docker Compose deployments; required externally for standalone binary runs).
 - **LLM credentials**: Either a Claude subscription token generated with `claude setup-token` (on any machine with Claude Code and a browser; entered in the web UI after startup) or an Anthropic / OpenAI-compatible API key (in the web UI, or as `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` in `.env`).
 - **Host ports**: `8787` (web console) and `8788` (traffic recording proxy) free on `127.0.0.1`.

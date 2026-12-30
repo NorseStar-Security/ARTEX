@@ -553,6 +553,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     queued         BOOLEAN NOT NULL DEFAULT false,
     queued_at      TIMESTAMPTZ,
     queue_mode     TEXT NOT NULL DEFAULT '',
+    worker_memory_profile TEXT NOT NULL DEFAULT 'standard'
+                     CHECK (worker_memory_profile IN ('standard','heavy')),
     llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL,
     active_llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL,
     llm_chain_revision BIGINT NOT NULL DEFAULT 0,
@@ -598,6 +600,8 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEF
 -- exploration that already owns goals/history.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued_at TIMESTAMPTZ;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queue_mode TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS worker_memory_profile TEXT NOT NULL DEFAULT 'standard'
+    CHECK (worker_memory_profile IN ('standard','heavy'));
 -- Pause freeze for the task timeout budget: stamped when a task is paused; on
 -- admission out of the paused state deadline_at is shifted forward by the paused
 -- interval (now() - paused_at) so pause time does not consume the timeout (#1).
@@ -811,6 +815,7 @@ CREATE TABLE IF NOT EXISTS task_scope (
     domain      TEXT,          -- root_domain / subdomain
     net         CIDR,          -- ip / cidr
     value       TEXT,          -- icp / keyword
+    port        INTEGER NOT NULL DEFAULT 0 CHECK (port >= 0 AND port <= 65535),
     source      TEXT NOT NULL DEFAULT 'auto' CHECK (source IN ('auto','agent','manual','turbo')),
     reason      TEXT,
     expanded    BOOLEAN NOT NULL DEFAULT FALSE,
@@ -820,6 +825,18 @@ ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS expanded BOOLEAN NOT NULL DEFAUL
 ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS approved_by_operator BOOLEAN NOT NULL DEFAULT FALSE;
 -- Old database upgrade: expand task scope to match the company scope's single-textbox recognition capability.
 ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS value TEXT;
+ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS port INTEGER NOT NULL DEFAULT 0;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'task_scope'::regclass
+          AND conname = 'task_scope_port_check'
+    ) THEN
+        ALTER TABLE task_scope ADD CONSTRAINT task_scope_port_check
+            CHECK (port >= 0 AND port <= 65535);
+    END IF;
+END $$;
 ALTER TABLE task_scope DROP CONSTRAINT IF EXISTS task_scope_kind_check;
 ALTER TABLE task_scope ADD CONSTRAINT task_scope_kind_check
     CHECK (kind IN ('company','root_domain','subdomain','exact_host','ip','cidr','icp','keyword','app'));
@@ -838,8 +855,9 @@ BEGIN
 END $$;
 -- Dedup: the same scope entry is stored only once per task (auto-fill bulk inserts rely on it for idempotence).
 DROP INDEX IF EXISTS uq_task_scope;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_task_scope_v2 ON task_scope(
-    task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''));
+DROP INDEX IF EXISTS uq_task_scope_v2;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_scope_v3 ON task_scope(
+    task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''), port);
 CREATE INDEX IF NOT EXISTS idx_ts_domain  ON task_scope(domain) WHERE kind IN ('root_domain','subdomain');
 CREATE INDEX IF NOT EXISTS idx_ts_net     ON task_scope USING GIST(net inet_ops) WHERE kind IN ('ip','cidr');
 CREATE INDEX IF NOT EXISTS idx_ts_company ON task_scope(company_id) WHERE kind = 'company';
@@ -1346,6 +1364,11 @@ ALTER TABLE findings ADD COLUMN IF NOT EXISTS confidence_rationale TEXT NOT NULL
 -- lessons still read status. Server whitelist, no CHECK (same as status).
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_state TEXT NOT NULL DEFAULT 'none';
 CREATE INDEX IF NOT EXISTS idx_findings_report_state ON findings (report_state, created_at DESC);
+-- Optional CVSS v3.1 base vector (#2084), canonical form, validated
+-- server-side (no CHECK, same as status). Only the vector is stored; the
+-- base score and qualitative rating are computed from it on read/export,
+-- never stored. NULL = no vector; such findings behave as before.
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS cvss_vector TEXT;
 
 CREATE TABLE IF NOT EXISTS traffic_evidence_snapshots (
     id TEXT PRIMARY KEY,

@@ -46,6 +46,8 @@ ARTEX enforces strict credential isolation for subscription tokens:
 
 Subscription profiles are **pinned**: work assigned to a `claude-oauth` profile never fails over to another profile—not through the global failover pool, task profile chains, or circuit breakers. Even if a pay-per-token API profile appears later in a profile chain, a `claude-oauth` profile acts as the terminal entry in that chain. When quota runs low, tasks pause cleanly and wait for the window to reset rather than spending API credit.
 
+The same holds when a `claude-oauth` profile is the [stall escalation](OPS.md) profile (`ARTEX_ESCALATION_LLM_PROFILE`): a failed escalated run falls back to the task's normal profile only if that one is `claude-oauth` too. If the token is already on hold when a run would escalate, the run simply stays on its normal profile. The reverse is your explicit choice: a paid escalation profile does take over stalled runs of a subscription task.
+
 Fixed runtime parameters:
 
 - **Session lifecycle**: Idle SDK sessions close after 30 minutes. The sidecar process stops automatically after 30 minutes with no active sessions or calls.

@@ -63,6 +63,7 @@ import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { formatBytes, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, removeLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { updateQuery } from "@/lib/navigation";
+import { conversationPollDelay } from "@/lib/polling";
 import { isBtwCommand } from "@/lib/side-questions";
 import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -193,6 +194,7 @@ function Composer({
                   type="button"
                   className="ms-0.5 text-muted-foreground hover:text-foreground"
                   onClick={() => onRemoveAttachment(a.path)}
+                  aria-label={t("Remove")}
                   title={t("Remove")}
                 >
                   <XIcon className="size-3" />
@@ -202,8 +204,8 @@ function Composer({
           ))}
         </div>
       )}
-      <div className="flex flex-wrap items-center gap-2">
-        {leftSlot ? <div className="w-full sm:w-auto">{leftSlot}</div> : null}
+      <div className="flex flex-wrap items-start gap-2">
+        {leftSlot ? <div className="mt-1 w-full sm:w-auto">{leftSlot}</div> : null}
         {onPickFiles && (
           <>
             <input
@@ -220,10 +222,12 @@ function Composer({
               }}
             />
             <Button
+              className="mt-1"
               size="icon"
               variant="ghost"
               onClick={() => fileInputRef.current?.click()}
               disabled={disabled || uploading}
+              aria-label={t("Upload files")}
               title={t("Upload files")}
             >
               {uploading ? <Loader2Icon className="size-4 animate-spin" /> : <PaperclipIcon className="size-4" />}
@@ -231,6 +235,7 @@ function Composer({
           </>
         )}
         <MentionTextarea
+          aria-label={t("Type a message, @ to reference records, Enter to send")}
           className="max-h-40 min-h-10 min-w-0 flex-1 resize-none"
           rows={1}
           placeholder={placeholder}
@@ -240,18 +245,33 @@ function Composer({
           onKeyDown={onKeyDown}
         />
         {running && allowBtw && isBtwCommand(value) && (
-          <Button size="icon" onClick={onSend} aria-label={t("Send side question")} title={t("Send side question")}>
+          <Button
+            className="mt-1"
+            size="icon"
+            onClick={onSend}
+            aria-label={t("Send side question")}
+            title={t("Send side question")}
+          >
             <ArrowUpIcon />
           </Button>
         )}
         {running ? (
           // while a run is in flight the send button becomes a stop button —
           // aborts just this session (the trigger queue keeps going).
-          <Button size="icon" variant="destructive" onClick={onStop} disabled={stopDisabled} title={t("Stop this run")}>
+          <Button
+            className="mt-1"
+            size="icon"
+            variant="destructive"
+            onClick={onStop}
+            disabled={stopDisabled}
+            aria-label={t("Stop this run")}
+            title={t("Stop this run")}
+          >
             <Square className="size-3.5 fill-current" />
           </Button>
         ) : (
           <Button
+            className="mt-1"
             size="icon"
             onClick={onSend}
             disabled={disabled || (!value.trim() && atts.length === 0)}
@@ -369,7 +389,7 @@ function DraftChat({
   agents: Agent[];
   profiles: LLMProfile[];
   defaultAgentKey?: string | null;
-  onStarted: (c: Conversation, pending?: { input?: string; attachments?: ChatAttachment[] }) => void;
+  onStarted: (c: Conversation, pending?: { input?: string; attachments?: ChatAttachment[] }, select?: boolean) => void;
 }) {
   const [state, dispatch] = React.useReducer(draftChatReducer, null, () => ({
     ...initialDraftChatState,
@@ -379,6 +399,14 @@ function DraftChat({
   const sending = state.requests.send.pending;
   const uploading = state.requests.upload.pending;
   const prevDefaultAgentKey = React.useRef<string | null>(defaultAgentKey);
+  // False once the user has left this draft while a request was still pending.
+  const mounted = React.useRef(true);
+  React.useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   // Default to the active agent filter (falling back to Auto) on load and
   // whenever the sidebar agent filter changes.
@@ -394,13 +422,16 @@ function DraftChat({
     const msg = input.trim();
     if (!msg || !agentKey || sending) return;
     dispatch({ type: "request/started", key: "send" });
+    let created: Conversation | undefined;
     try {
-      const c = await api.createConversation(agentKey, "", llmProfileId);
-      await api.sendConversationMessage(c.id, msg);
-      onStarted(c);
+      created = await api.createConversation(agentKey, "", llmProfileId);
+      await api.sendConversationMessage(created.id, msg);
+      onStarted(created);
     } catch (e) {
       toast.error(t("Send failed: {error}", { error: (e as Error).message }));
       dispatch({ type: "request/finished", key: "send" });
+      // The conversation already exists: keep the text in it, and open it unless the user has moved on.
+      if (created) onStarted(created, { input: msg }, mounted.current);
     }
   }
 
@@ -412,19 +443,21 @@ function DraftChat({
   async function pickFiles(files: File[]) {
     if (files.length === 0 || !agentKey || uploading || sending) return;
     dispatch({ type: "request/started", key: "upload" });
+    let created: Conversation | undefined;
     try {
-      const c = await api.createConversation(agentKey, "", llmProfileId);
-      const r = await api.chatUpload("session", `conv-${c.id}`, files);
-      onStarted(c, { input, attachments: r.attachments });
+      created = await api.createConversation(agentKey, "", llmProfileId);
+      const r = await api.chatUpload("session", `conv-${created.id}`, files);
+      onStarted(created, { input, attachments: r.attachments });
     } catch (e) {
       toast.error(t("Upload failed: {error}", { error: (e as Error).message }));
       dispatch({ type: "request/finished", key: "upload" });
+      if (created) onStarted(created, { input }, mounted.current);
     }
   }
 
   const agentPicker = (
     <Select value={agentKey} onValueChange={(key) => dispatch({ type: "agentChanged", agentKey: key })}>
-      <SelectTrigger className="w-full sm:w-40">
+      <SelectTrigger className="w-full sm:w-40" aria-label={t("Select an agent…")}>
         <SelectValue placeholder={t("Select an agent…")} />
       </SelectTrigger>
       <SelectContent>
@@ -508,7 +541,7 @@ function ChatView({
   const approvalFocus: ReturnType<typeof useApprovalFocus> = useApprovalFocus({ conversationId: conv.id });
   // Upload method 1: already-uploaded attachments (stored under sessions/conv-<id>/uploads/) are sent with the next message.
   const [state, dispatch] = React.useReducer(chatViewReducer, initial, initChatViewState);
-  const { messages, running, historyLoaded, hasMore } = state.transcript;
+  const { messages, running, initialHistory, hasMore } = state.transcript;
   const { input, attachments } = state.composer;
   // Keep the page's draft in step, so reopening restores only what is still unsent.
   React.useEffect(() => {
@@ -597,25 +630,27 @@ function ChatView({
     if (conv.running) dispatch({ type: "transcriptChanged", patch: { running: true } });
   }, [conv.running]);
 
-  // poll while a turn is running: pull new steps after the cursor.
+  // Wait for the initial history cursor before draining the tail. Starting at
+  // zero on open would replay the entire thread alongside the latest page.
   React.useEffect(() => {
-    if (!running) return;
+    if (!running || initialHistory === "pending") return;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     const tick = async () => {
-      let keepPolling = true;
+      let delay: number | null = 1000;
       try {
-        const r = await api.conversationMessages(conv.id, cursorRef.current);
+        const since = cursorRef.current;
+        const r = await api.conversationMessages(conv.id, since);
         if (!live) return;
-        dispatch({ type: "messagesPolled", items: r.items, running: r.running });
+        delay = conversationPollDelay(since, r, initialHistory);
+        dispatch({ type: "messagesPolled", items: r.items, running: delay !== null });
         cursorRef.current = Math.max(cursorRef.current, r.cursor);
-        keepPolling = r.running;
-        if (!r.running) onTitleMaybeChanged(); // first-turn auto-title landed
+        if (delay === null) onTitleMaybeChanged(); // first-turn auto-title landed
       } catch {
         /* transient — keep polling */
       } finally {
         // Slow responses must not overlap another poll with the same cursor.
-        if (live && keepPolling) timer = setTimeout(() => void tick(), 1000);
+        if (live && delay !== null) timer = setTimeout(() => void tick(), delay);
       }
     };
     void tick();
@@ -623,7 +658,7 @@ function ChatView({
       live = false;
       clearTimeout(timer);
     };
-  }, [running, conv.id, onTitleMaybeChanged]);
+  }, [running, initialHistory, conv.id, onTitleMaybeChanged]);
 
   const loadFocusPage = React.useCallback(
     (before: number) => api.conversationHistory(conv.id, before, HISTORY_PAGE),
@@ -636,7 +671,7 @@ function ChatView({
   }, []);
   const focusHistory: ReturnType<typeof useApprovalHistory> = useApprovalHistory(
     approvalFocus.state?.source,
-    historyLoaded,
+    initialHistory !== "pending",
     messages,
     loadFocusPage,
     mergeFocusPage,
@@ -1582,12 +1617,12 @@ export default function ChatPage() {
               agents={chatAgents}
               profiles={profiles}
               defaultAgentKey={agentFilter}
-              onStarted={(c, pending) => {
+              onStarted={(c, pending, select = true) => {
                 // Insert the new conversation immediately so `selected` resolves to
                 // it on this render (switching to ChatView right away, before the
                 // async reloadConvs lands); reloadConvs then reconciles titles etc.
                 dispatch({ type: "conversationStarted", conversation: c, pending });
-                setSelectedId(c.id);
+                if (select) setSelectedId(c.id);
                 void reloadConvs();
               }}
             />

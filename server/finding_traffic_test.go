@@ -35,6 +35,7 @@ func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(str
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.traffic.SetPolicyStart(m.constraintPolicyStart)
 	task, err := m.CreateTask("traffic evidence API", "local evidence", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -224,6 +225,10 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 	}
 	if w = req("GET", fmt.Sprintf("/api/exploration/findings/%d/traffic/%d", other.FindingID, first), ""); w.Code != 404 {
 		t.Fatal(w.Code, w.Body)
+	}
+	w = req("GET", "/api/exploration/findings/export?format=json&scope=filtered&severity=%20%20", "")
+	if w.Code != 400 {
+		t.Fatalf("whitespace-only severity export filter returned %d, want 400", w.Code)
 	}
 	exportURL := fmt.Sprintf("/api/exploration/findings/export?format=md-zip&scope=selected&ids=%d", f.FindingID)
 	w = req("GET", exportURL, "")
@@ -515,6 +520,7 @@ func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {
 }
 
 func TestFindingsZipLongNonASCIINameStaysUTF8(t *testing.T) {
+	t.Parallel()
 	f := &db.DBFinding{ID: 7, Severity: "high", Name: strings.Repeat("跨站脚本", 12)}
 	var buf bytes.Buffer
 	if err := writeFindingsEvidenceZip(&buf, []*db.DBFinding{f}, t.TempDir(), time.Now()); err != nil {
@@ -531,6 +537,7 @@ func TestFindingsZipLongNonASCIINameStaysUTF8(t *testing.T) {
 }
 
 func TestScopedFindingRecorderTrafficScopeForTask(t *testing.T) {
+	t.Parallel()
 	tr, err := traffic.Open(filepath.Join(t.TempDir(), "traffic"), ":0")
 	if err != nil {
 		t.Fatal(err)

@@ -16,6 +16,118 @@ context_tasks AS (
   WHERE relation.task_id=$1
 )`
 
+// context_domain_rows is the domain-bearing scope active in the current task
+// context (current task plus direct source tasks). Shared-IP matching uses it
+// only to corroborate that a named host already belongs to declared scope;
+// IP/CIDR network rules still come from each query's own scope_rows.
+// Materialize just the domain rules once. Inlining this into the correlated
+// shared-IP check can repeat the declared-scope lookup for each candidate.
+const contextDomainRowsDeclaredCTE = `context_domain_rows AS MATERIALIZED (
+  SELECT ts.kind, ts.domain, ts.port
+  FROM task_scope ts
+  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  WHERE ts.kind IN ('exact_host','root_domain','subdomain') AND ` + declaredScopeFilter + `
+)`
+
+// contextDomainRowsApprovedCTE is the operator-approved variant used by the
+// read paths whose scope_rows only include approved rows.
+const contextDomainRowsApprovedCTE = `context_domain_rows AS (
+  SELECT ts.*
+  FROM task_scope ts
+  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  WHERE ts.approved_by_operator=true AND ` + declaredScopeFilter + `
+)`
+
+// Hostname comparisons go through the same normalization as DomainKey (trim
+// whitespace, lowercase, drop trailing dots) so an imported URL such as
+// https://api.example.com./ still matches its approved exact_host row.
+const (
+	normAssetDomain     = `rtrim(lower(btrim(a.domain)), '.')`
+	normAssetRootDomain = `rtrim(lower(btrim(a.root_domain)), '.')`
+	normScopeDomain     = `rtrim(lower(btrim(ds.domain)), '.')`
+)
+
+// assetEffectivePortSQL derives the numeric port (1..65535, or 0 if none) of a
+// service or endpoint asset: a.port when stored, otherwise an explicit :port in
+// a.url, otherwise the scheme default (80 for http/ws, 443 for https/wss).
+const assetEffectivePortSQL = `COALESCE(
+  NULLIF(a.port, 0),
+  CASE
+    WHEN (regexp_match(COALESCE(a.url, ''), '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/@?#]*@)?(?:\[[^]]+\]|[^/:?#]+):([0-9]{1,5})(?:[/?#]|$)'))[1] IS NOT NULL
+     AND ((regexp_match(COALESCE(a.url, ''), '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/@?#]*@)?(?:\[[^]]+\]|[^/:?#]+):([0-9]{1,5})(?:[/?#]|$)'))[1])::integer BETWEEN 1 AND 65535
+    THEN ((regexp_match(COALESCE(a.url, ''), '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/@?#]*@)?(?:\[[^]]+\]|[^/:?#]+):([0-9]{1,5})(?:[/?#]|$)'))[1])::integer
+    ELSE NULL
+  END,
+  CASE
+    WHEN lower(COALESCE(a.url, '')) LIKE 'https://%' OR lower(COALESCE(a.url, '')) LIKE 'wss://%' THEN 443
+    WHEN lower(COALESCE(a.url, '')) LIKE 'http://%' OR lower(COALESCE(a.url, '')) LIKE 'ws://%' THEN 80
+    ELSE 0
+  END
+)`
+
+const (
+	assetMatchesScopePortTS = `(ts.port = 0 OR a.type NOT IN ('service','endpoint') OR (` + assetEffectivePortSQL + `) = ts.port)`
+	assetMatchesScopePortDS = `(ds.port = 0 OR a.type NOT IN ('service','endpoint') OR (` + assetEffectivePortSQL + `) = ds.port)`
+)
+
+// ipScopeAssetBelongsToContext keeps an ip/cidr scope match from pulling
+// unrelated global assets that merely share a CDN/edge IP with the task's
+// target. Assets that are IP-literal, associated with the task context, or
+// covered by a declared domain scope row in context_domain_rows still match;
+// named services from another target on the same shared IP do not.
+const ipScopeAssetBelongsToContext = `(
+  a.domain IS NULL OR try_inet(` + normAssetDomain + `) IS NOT NULL
+  OR EXISTS (SELECT 1 FROM context_tasks ctx WHERE ctx.task_id = ANY(a.task_ids))
+  OR EXISTS (
+    SELECT 1 FROM context_domain_rows ds
+    WHERE ` + normScopeDomain + ` <> ''
+      AND ` + assetMatchesScopePortDS + `
+      AND (
+        (ds.kind = 'exact_host' AND ` + normAssetDomain + ` = ` + normScopeDomain + `)
+        OR (
+          ds.kind IN ('root_domain','subdomain')
+          AND (
+            ` + normAssetDomain + ` = ` + normScopeDomain + `
+            OR ` + normAssetRootDomain + ` = ` + normScopeDomain + `
+            OR (a.domain IS NOT NULL AND right(` + normAssetDomain + `, length(` + normScopeDomain + `)+1) = '.' || ` + normScopeDomain + `)
+            OR (a.root_domain IS NOT NULL AND right(` + normAssetRootDomain + `, length(` + normScopeDomain + `)+1) = '.' || ` + normScopeDomain + `)
+          )
+        )
+      )
+  )
+)`
+
+// Match all scoped networks in one pass, even without the optional GiST
+// index. OFFSET 0 keeps the correlated shared-IP and per-row port checks
+// outside the subquery so PostgreSQL runs them only for matching addresses.
+const contextIPMatch = `FROM (
+    SELECT * FROM assets
+    WHERE EXISTS (SELECT 1 FROM scope_rows WHERE kind IN ('ip','cidr'))
+      AND (
+        (ip IS NOT NULL AND try_inet(ip) <<= ANY(ARRAY(SELECT net::inet FROM scope_rows WHERE kind IN ('ip','cidr'))))
+        OR (domain IS NOT NULL AND try_inet(domain) <<= ANY(ARRAY(SELECT net::inet FROM scope_rows WHERE kind IN ('ip','cidr'))))
+      )
+    OFFSET 0
+  ) a
+  WHERE ` + ipScopeAssetBelongsToContext + `
+    AND EXISTS (
+      SELECT 1 FROM scope_rows ts
+      WHERE ts.kind IN ('ip','cidr')
+        AND (
+          (a.ip IS NOT NULL AND try_inet(a.ip) <<= ts.net)
+          OR (a.domain IS NOT NULL AND try_inet(a.domain) <<= ts.net)
+        )
+        AND ` + assetMatchesScopePortTS + `
+    )`
+
+// The uncorrelated EXISTS lets PostgreSQL skip the whole join when there
+// are no ICP rules, whichever side it chooses for the outer loop.
+const contextICPMatch = `FROM scope_rows ts JOIN assets a ON (
+       lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
+       OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
+  )
+  WHERE ts.kind='icp' AND EXISTS (SELECT 1 FROM scope_rows WHERE kind='icp')`
+
 const contextCoverageCTE = directTaskContextCTE + `,
 task_companies AS (
   SELECT DISTINCT ts.company_id
@@ -29,6 +141,7 @@ scope_rows AS (
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
   WHERE ` + declaredScopeFilter + `
 ),
+` + contextDomainRowsDeclaredCTE + `,
 ` + coverageScopeMatches + `,
 target AS (
   SELECT a.id, a.type, a.label
@@ -91,6 +204,7 @@ task_companies AS (
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
   WHERE ts.kind='company' AND ts.company_id IS NOT NULL AND ts.approved_by_operator=true
 ),
+` + contextDomainRowsApprovedCTE + `,
 scope_rows AS (
   SELECT ts.*
   FROM task_scope ts
@@ -104,22 +218,24 @@ scope_matches AS (
   UNION
   SELECT a.id, a.company_id
   FROM scope_rows ts JOIN assets a ON a.root_domain = ts.domain
-  WHERE ts.kind='root_domain'
+  WHERE ts.kind='root_domain' AND ` + assetMatchesScopePortTS + `
   UNION
   SELECT a.id, a.company_id
   FROM scope_rows ts JOIN assets a ON a.domain = ts.domain
-  WHERE ts.kind='subdomain'
+  WHERE ts.kind='subdomain' AND ` + assetMatchesScopePortTS + `
+  UNION
+  SELECT a.id, a.company_id
+  FROM scope_rows ts JOIN assets a
+    ON ` + normAssetDomain + ` <> ''
+   AND ` + normAssetDomain + ` = rtrim(lower(btrim(ts.domain)), '.')
+  WHERE ts.kind='exact_host' AND ` + assetMatchesScopePortTS + `
   UNION
   SELECT a.id, a.company_id
   FROM scope_rows ts JOIN assets a ON (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain))
-  WHERE ts.kind IN ('ip','cidr')
+  WHERE ts.kind IN ('ip','cidr') AND ` + ipScopeAssetBelongsToContext + ` AND ` + assetMatchesScopePortTS + `
   UNION
   SELECT a.id, a.company_id
-  FROM scope_rows ts JOIN assets a ON (
-       lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-  )
-  WHERE ts.kind='icp'
+  ` + contextICPMatch + `
 ),
 target AS (
   SELECT a.id
@@ -134,7 +250,7 @@ target AS (
 func (s *AssetStore) ListTaskScopeWithSources(taskID int64) ([]TaskScope, error) {
 	rows, err := s.db.Query(`WITH `+directTaskContextCTE+`
 SELECT ts.id, ts.task_id, ts.kind, COALESCE(ts.company_id,0), COALESCE(c.name,''), COALESCE(ts.domain,''),
-       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,''), COALESCE(ts.expanded,false),
+       COALESCE(ts.net::text,''), COALESCE(ts.value,''), COALESCE(ts.port,0), ts.source, COALESCE(ts.reason,''), COALESCE(ts.expanded,false),
        COALESCE(ts.approved_by_operator,false)
 FROM task_scope ts
 JOIN context_tasks ctx ON ctx.task_id=ts.task_id
@@ -148,7 +264,7 @@ ORDER BY CASE WHEN ts.task_id=$1 THEN 0 ELSE 1 END, ts.id`, taskID)
 	for rows.Next() {
 		var scope TaskScope
 		var companyID int64
-		if err := rows.Scan(&scope.ID, &scope.TaskID, &scope.Kind, &companyID, &scope.CompanyName, &scope.Domain, &scope.Net, &scope.Value, &scope.Source, &scope.Reason, &scope.Expanded, &scope.ApprovedByOperator); err != nil {
+		if err := rows.Scan(&scope.ID, &scope.TaskID, &scope.Kind, &companyID, &scope.CompanyName, &scope.Domain, &scope.Net, &scope.Value, &scope.Port, &scope.Source, &scope.Reason, &scope.Expanded, &scope.ApprovedByOperator); err != nil {
 			return nil, err
 		}
 		if companyID > 0 {
@@ -162,8 +278,9 @@ ORDER BY CASE WHEN ts.task_id=$1 THEN 0 ELSE 1 END, ts.id`, taskID)
 // TaskCoverageWithSources computes one coverage view over the union of the
 // current task and its direct sources: source scopes and fact-anchored assets
 // extend the denominator, while fact anchors count as tested. Auto scope rows
-// count only under a declared domain or IP root (declaredScopeFilter), and an intent anchor
-// alone (insert_assets, asset_ids) no longer adds an asset. No row is copied.
+// count only under a declared domain or IP root (declaredScopeFilter), and an
+// intent anchor alone (insert_assets, asset_ids) no longer adds an asset. No
+// row is copied.
 func (s *AssetStore) TaskCoverageWithSources(taskID int64) (*Coverage, error) {
 	cov := &Coverage{ByType: []CoverageByType{}}
 	_ = s.db.QueryRow(`WITH `+directTaskContextCTE+`
@@ -216,10 +333,11 @@ scope_rows AS (
   FROM task_scope ts
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 ),
+`+contextDomainRowsDeclaredCTE+`,
 context_assets AS (
   SELECT DISTINCT a.id
   FROM assets a
-  WHERE EXISTS (SELECT 1 FROM context_tasks ctx WHERE ctx.task_id=ANY(a.task_ids))
+  WHERE a.task_ids && ARRAY(SELECT task_id FROM context_tasks)
   UNION
   SELECT ea.asset_id
   FROM exploration_anchors ea
@@ -232,22 +350,17 @@ context_assets AS (
   UNION
   SELECT a.id
   FROM scope_rows ts JOIN assets a ON a.root_domain = ts.domain
-  WHERE ts.kind='root_domain'
+  WHERE ts.kind='root_domain' AND `+assetMatchesScopePortTS+`
   UNION
   SELECT a.id
   FROM scope_rows ts JOIN assets a ON a.domain = ts.domain
-  WHERE ts.kind='subdomain'
+  WHERE ts.kind='subdomain' AND `+assetMatchesScopePortTS+`
   UNION
   SELECT a.id
-  FROM scope_rows ts JOIN assets a ON ts.net >>= try_inet(a.ip)
-  WHERE ts.kind IN ('ip','cidr')
+  `+contextIPMatch+`
   UNION
   SELECT a.id
-  FROM scope_rows ts JOIN assets a ON (
-       lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-  )
-  WHERE ts.kind='icp'
+  `+contextICPMatch+`
 )
 SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,'')
 FROM assets a JOIN context_assets ctx ON ctx.id=a.id

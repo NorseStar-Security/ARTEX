@@ -6,6 +6,7 @@ import (
 )
 
 func TestWirePromptsRequireRaceHTTPWithExample(t *testing.T) {
+	t.Parallel()
 	seeds := BuiltinPromptSeeds()
 	planner := seeds["planner"]
 	for _, want := range []string{
@@ -39,6 +40,7 @@ func TestWirePromptsRequireRaceHTTPWithExample(t *testing.T) {
 }
 
 func TestCausalSignalsAndWireBridgePrompts(t *testing.T) {
+	t.Parallel()
 	seeds := BuiltinPromptSeeds()
 	planner := seeds["planner"]
 	for _, want := range []string{
@@ -91,6 +93,9 @@ func TestCausalSignalsAndWireBridgePrompts(t *testing.T) {
 		if !strings.Contains(trafficBlk, want) {
 			t.Errorf("workerTrafficBlock(true) missing %q", want)
 		}
+	}
+	if strings.Count(trafficBlk, wireToolsRule) != 1 || !strings.Contains(wireToolsRule, "RaceHTTP") || !strings.Contains(wireToolsRule, "desync_probe") {
+		t.Errorf("workerTrafficBlock(true) misses the rule of the wire tools")
 	}
 	if workerTrafficBlock(false) != "" {
 		t.Errorf("workerTrafficBlock(false) should be empty")

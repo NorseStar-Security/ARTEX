@@ -15,6 +15,12 @@ import { ApiError, apiFetch, errorMessage, getToken } from "@/lib/api-fetch";
 import { clearSession } from "@/lib/auth";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { shouldUseChunkedUpload, type UploadOptions, uploadFilesChunked } from "@/lib/chunked-upload";
+import {
+  findingPoCBundlePath,
+  findingVerifyReplayPath,
+  type PoCDownloadFormat,
+  pocDownloadFilename,
+} from "@/lib/finding-poc";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
 import { SSEStream } from "@/lib/sse";
@@ -90,8 +96,10 @@ import type {
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
+  PoCBundleResponse,
   PromptVar,
   PromptVersion,
+  ProxyPoolEntry,
   SessionTokenUsage,
   Settings,
   Severity,
@@ -140,6 +148,8 @@ import type {
   TrafficStreamDirection,
   TrafficStreamPage,
   UsageStats,
+  VerifyReplayRequest,
+  VerifyReplayResponse,
   WorkspaceFile,
   WorkspaceListing,
 } from "@/lib/types";
@@ -151,8 +161,12 @@ export { ApiError, ForbiddenError } from "@/lib/api-fetch";
 
 export const TARGET_GATE_POSTURE_REFRESH_EVENT = "artex:target-gate-posture-refresh";
 
+function isTaskCreation(method: string | undefined, path: string): boolean {
+  return method === "POST" && (path === "/tasks" || path === "/tasks-heavy");
+}
+
 function changesTargetGatePosture(method: string | undefined, path: string): boolean {
-  if (method === "POST" && path === "/tasks") return true;
+  if (isTaskCreation(method, path)) return true;
   if (method === "PATCH" && /^\/tasks\/[^/]+$/.test(path)) return true;
   if (method === "DELETE" && /^\/tasks\/[^/]+$/.test(path)) return true;
   if (method === "PATCH" && /^\/tasks\/[^/]+\/goals\/[^/]+$/.test(path)) return true;
@@ -190,7 +204,13 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     window.dispatchEvent(new Event(TARGET_GATE_POSTURE_REFRESH_EVENT));
   }
   if (r.status === 204) return undefined as T;
-  return r.json();
+  try {
+    return await r.json();
+  } catch (error) {
+    // A task may already exist. Let createTask handle an unreadable 2xx like a 204.
+    if (isTaskCreation(init?.method, path)) return undefined as T;
+    throw error;
+  }
 }
 
 // sseUrl builds a URL for Server-Sent Events streams.
@@ -394,6 +414,8 @@ export type TaskJepaView = {
 
 type ProfileReload = { active_profile_reload?: "applied" | "inactive" | "failed" };
 
+export class UnconfirmedTaskCreationError extends Error {}
+
 export const api = {
   previewLLMPolicy: (input: LLMPolicyInput) => post<LLMCachePolicy>("/llm/policy", input),
   // Backend application version (injected via ldflags at release, default "dev").
@@ -432,13 +454,19 @@ export const api = {
     post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
 
   // ---- tasks ----
+  // A long goal is an excerpt here (goal_truncated); task() has the full text.
   tasks: (companyId: number | null = null) =>
-    get<{ tasks: Task[]; active: string }>(`/tasks${companyId ? `?company=${companyId}` : ""}`).then((r) => ({
-      tasks: arr(r.tasks),
-      active: r.active ?? "",
-    })),
+    get<{ tasks: Task[]; active: string }>(`/tasks?goal=excerpt${companyId ? `&company=${companyId}` : ""}`).then(
+      (r) => ({
+        tasks: arr(r.tasks),
+        active: r.active ?? "",
+      }),
+    ),
+  // IDs of the tasks whose full goal contains the query, ignoring case.
+  searchTaskGoals: (query: string, signal?: AbortSignal) =>
+    http<{ ids: string[] | null }>(`/tasks/search?q=${encodeURIComponent(query)}`, { signal }).then((r) => arr(r.ids)),
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
-  createTask: (input: {
+  createTask: async (input: {
     name?: string;
     categoryId?: number;
     description: string;
@@ -451,14 +479,17 @@ export const api = {
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
-    taskMode?: "goal" | "coverage";
+    taskMode?: "goal" | "coverage" | "ctf";
+    workerMemoryProfile?: "standard" | "heavy";
     coverageProfile?: CoverageProfile;
     interceptRules?: AssetInterceptRuleInput[];
     credentials?: TaskCredentialInput[];
     targetGate?: boolean; // omitted = backend default (on for scoped tasks); false = explicit opt-out
     turbo?: boolean; // omitted = off
-  }) =>
-    post<Task>("/tasks", {
+  }) => {
+    // A pre-profile panel would silently ignore an extra field on POST /tasks.
+    const heavy = input.workerMemoryProfile === "heavy";
+    const task = await post<Task>(heavy ? "/tasks-heavy" : "/tasks", {
       name: input.name ?? "",
       category_id: input.categoryId ?? null,
       description: input.description,
@@ -472,12 +503,29 @@ export const api = {
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = the backend normalizes to the default 600 (10min)
       coverage_enabled: input.coverageEnabled ?? true, // on by default; false disables the asset coverage feature
       task_mode: input.taskMode, // undefined is dropped by JSON.stringify: backend defaults to "goal"
+      worker_memory_profile: heavy ? "heavy" : undefined,
       coverage_profile: input.taskMode === "coverage" ? input.coverageProfile : undefined,
       intercept_rules: input.interceptRules ?? [], // task-level asset interception rules
       credentials: input.credentials ?? [], // test accounts declared at creation; an empty password = the agent generates and records it (#3)
       target_gate: input.targetGate, // undefined is dropped by JSON.stringify: the backend then defaults it on for scoped tasks
       turbo: input.turbo, // undefined is dropped by JSON.stringify, so an untouched form sends the same payload as before
-    }),
+    });
+    const profile = task?.worker_memory_profile;
+    const confirmed = heavy ? profile === "heavy" : profile === undefined || profile === "standard";
+    if (typeof task?.id !== "string" || !task.id.trim() || !confirmed) {
+      throw new UnconfirmedTaskCreationError(
+        heavy
+          ? t("The server did not confirm the heavy profile. Check the task list before retrying.")
+          : t("Task creation could not be confirmed. Check the task list before retrying."),
+      );
+    }
+    return task;
+  },
+  workerMemoryProfiles: (signal?: AbortSignal) =>
+    http<{ standard_mib?: number; heavy_mib?: number; heavy_available?: boolean; sandbox_required?: boolean }>(
+      "/sandbox/worker-memory-profiles",
+      { signal },
+    ),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
   updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
   setTaskTargetGate: (id: string, targetGate: boolean) => patch<Task>(`/tasks/${id}`, { target_gate: targetGate }),
@@ -552,7 +600,7 @@ export const api = {
       items: arr(response.items),
     }));
   },
-  taskArchive: (id: number) => get<TaskArchive>(`/task-archives/${id}`),
+  taskArchive: (id: number) => http<TaskArchive>(`/task-archives/${id}`, { cache: "no-store" }),
   archiveTask: (id: string) => post<TaskArchive>(`/tasks/${id}/archive`),
   archiveTasks: (taskIds: string[]) =>
     post<{ items: ArchiveBatchItem[] }>("/tasks/archive/batch", { task_ids: taskIds }),
@@ -677,9 +725,14 @@ export const api = {
   taskEgress: (id: string) => get<TaskEgressView>(`/tasks/${id}/egress`),
   // World model status, counters, calibration and latest surprises of this task (read-only, always 200).
   taskJepa: (id: string) => get<TaskJepaView>(`/tasks/${id}/jepa`),
-  // Manually add one test scope row (kind=company/root_domain/subdomain/ip/cidr).
-  addTaskScope: (id: string, kind: string, value: string, reason?: string) =>
-    post<TaskScopeRow>(`/tasks/${id}/scope`, { kind, value, reason }),
+  // Manually add one test scope row (kind=company/root_domain/subdomain/exact_host/ip/cidr/icp/keyword; optional port 1..65535).
+  addTaskScope: (id: string, kind: string, value: string, reason?: string, port?: number) =>
+    post<TaskScopeRow>(`/tasks/${id}/scope`, {
+      kind,
+      value,
+      ...(port !== undefined && port > 0 ? { port } : {}),
+      reason,
+    }),
   // Delete one test scope row of this task.
   deleteTaskScope: (id: string, scopeId: number) => del<{ ok: boolean }>(`/tasks/${id}/scope/${scopeId}`),
   // Intents / facts / findings of an asset within this task (for the coverage graph node drawer).
@@ -980,6 +1033,7 @@ export const api = {
       severity?: Severity;
       status?: FindingStatus;
       report_state?: FindingReportState;
+      cvss_vector?: string; // canonical CVSS v3.1 base vector; "" clears it
     },
   ) => patch<Finding>(`/exploration/findings/${id}`, fields),
   // Delete a vulnerability: removes the findings record + the source exploration node (gone from the findings list, the task findings tab, and the exploration graph together).
@@ -988,6 +1042,39 @@ export const api = {
     get<{ retests: FindingRetest[] }>(`/exploration/findings/${encodeURIComponent(id)}/retests`).then((r) =>
       arr(r.retests),
     ),
+  findingPoCBundle: (id: string, contextTask?: string) =>
+    get<PoCBundleResponse>(findingPoCBundlePath(id, "json", contextTask)),
+  downloadFindingPoC: async (id: string, format: PoCDownloadFormat, contextTask?: string) => {
+    const path = findingPoCBundlePath(id, format, contextTask);
+    let blob: Blob;
+    let filename: string;
+    if (MOCK) {
+      const res = await mockHandle<{ content: string | Uint8Array<ArrayBuffer>; mime: string; filename: string }>(
+        "GET",
+        path,
+      );
+      blob = new Blob([res.content], { type: res.mime });
+      filename = res.filename || pocDownloadFilename(id, format);
+    } else {
+      const r = await apiFetch(path);
+      if (!r.ok) {
+        throw new ApiError(await errorMessage(r, t("Download failed: {error}", { error: r.status })), r.status);
+      }
+      blob = await r.blob();
+      filename = pocDownloadFilename(id, format, r.headers.get("Content-Disposition"));
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    return { filename };
+  },
+  verifyFindingReplay: (id: string, req: VerifyReplayRequest, contextTask?: string) =>
+    post<VerifyReplayResponse>(findingVerifyReplayPath(id, contextTask), req),
   activeFindingRetests: () =>
     get<{ retests: ActiveFindingRetest[] }>("/exploration/findings/retests/active").then((r) => arr(r.retests)),
   startFindingRetest: (id: string, notes: string) =>
@@ -1031,10 +1118,11 @@ export const api = {
       assets: r.assets ?? {},
     }));
   },
-  activity: (task?: string, opts?: { intent?: string; since?: number; limit?: number }) => {
+  activity: (task?: string, opts?: { intent?: string; since?: number; latest?: boolean; limit?: number }) => {
     const q = new URLSearchParams();
     if (task) q.set("task", task);
     if (opts?.intent) q.set("intent", opts.intent);
+    if (opts?.latest) q.set("latest", "1");
     if (opts?.since) q.set("since", String(opts.since));
     if (opts?.limit) q.set("limit", String(opts.limit));
     return get<{ items: Activity[]; cursor: number }>(`/exploration/activity?${q.toString()}`).then((r) => ({
@@ -1093,6 +1181,7 @@ export const api = {
     method = "",
     q = "",
     opts: {
+      taskId?: string;
       body?: string;
       path?: string;
       status?: string;
@@ -1105,13 +1194,15 @@ export const api = {
       sort?: string;
       order?: string;
       company?: number | null;
+      signal?: AbortSignal;
     } = {},
   ) =>
-    get<TrafficResp>(
+    http<TrafficResp>(
       `/traffic?page=${page}&size=${size}` +
         (host ? `&host=${encodeURIComponent(host)}` : "") +
         (method && method !== "all" ? `&method=${encodeURIComponent(method)}` : "") +
         (q ? `&q=${encodeURIComponent(q)}` : "") +
+        (opts.taskId ? `&task_id=${encodeURIComponent(opts.taskId)}` : "") +
         (opts.body ? `&body=${encodeURIComponent(opts.body)}` : "") +
         (opts.path ? `&path=${encodeURIComponent(opts.path)}` : "") +
         (opts.status && opts.status !== "all" ? `&status=${encodeURIComponent(opts.status)}` : "") +
@@ -1123,6 +1214,7 @@ export const api = {
         (opts.sort ? `&sort=${encodeURIComponent(opts.sort)}` : "") +
         (opts.order ? `&order=${encodeURIComponent(opts.order)}` : "") +
         (opts.company ? `&company=${opts.company}` : ""),
+      { signal: opts.signal },
     ),
   trafficExchange: (id: string) => get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`),
   // One page of a WebSocket/SSE exchange's messages, in order.
@@ -1165,6 +1257,7 @@ export const api = {
       host?: string;
       method?: string;
       q?: string;
+      taskId?: string;
       body?: string;
       path?: string;
       status?: string;
@@ -1182,6 +1275,7 @@ export const api = {
     if (opts.host) qs.set("host", opts.host);
     if (opts.method && opts.method !== "all") qs.set("method", opts.method);
     if (opts.q) qs.set("q", opts.q);
+    if (opts.taskId) qs.set("task_id", opts.taskId);
     if (opts.body) qs.set("body", opts.body);
     if (opts.path) qs.set("path", opts.path);
     if (opts.status && opts.status !== "all") qs.set("status", opts.status);
@@ -1218,7 +1312,7 @@ export const api = {
     URL.revokeObjectURL(objectUrl);
     return { exported, matched, truncated, truncatedReason };
   },
-  trafficHosts: () => get<{ hosts: TrafficHost[] }>(`/traffic/hosts`),
+  trafficHosts: (signal?: AbortSignal) => http<{ hosts: TrafficHost[] }>(`/traffic/hosts`, { signal }),
   trafficDeleteHost: (host: string) => del<{ deleted: number }>(`/traffic?host=${encodeURIComponent(host)}`),
   trafficDeleteHosts: (hosts: string[]) => del<{ deleted: number }>(`/traffic/hosts`, { hosts }),
   // Purges every exchange and compacts the index; `reclaimed` is the bytes of
@@ -1244,6 +1338,8 @@ export const api = {
   ssrfVerification: () => get<{ url: string }>(`/settings/ssrf-verification`),
   setSSRFVerification: (url: string) => put<{ url: string }>(`/settings/ssrf-verification`, { url }),
   settings: () => get<Settings>(`/settings`),
+  // A read that must reach the server, never the HTTP cache.
+  settingsFresh: (signal?: AbortSignal) => http<Settings>(`/settings`, { cache: "no-store", signal }),
   setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
   noiseStatus: () => get<import("@/lib/types").NoiseStatus>(`/settings/noise`),
   // Run a real "test" search with the given (or saved) config to verify it works.
@@ -1259,6 +1355,20 @@ export const api = {
     post<{ ok: boolean; error?: string; latency_ms?: number; ip?: string }>(`/settings/global-proxy/test`, {
       global_proxy,
     }),
+
+  // ---- Proxy pool (#545): stored candidates for the global proxy ----
+  // Addresses are write-only: entries come back with address masked. On update, omit address to keep it.
+  proxyPool: (signal?: AbortSignal) =>
+    http<{ entries: ProxyPoolEntry[] }>(`/proxy-pool`, { signal }).then((r) => arr(r.entries)),
+  proxyPoolCreate: (body: { label: string; address: string; enabled?: boolean }) =>
+    post<ProxyPoolEntry>(`/proxy-pool`, body),
+  proxyPoolUpdate: (id: number, body: { label?: string; address?: string; enabled?: boolean }) =>
+    patch<ProxyPoolEntry>(`/proxy-pool/${id}`, body),
+  proxyPoolDelete: (id: number) => del<{ deleted: number }>(`/proxy-pool/${id}`),
+  // Makes the entry the global proxy. The answer's applied reports each best-effort step.
+  proxyPoolActivate: (id: number) => post<ProxyPoolEntry>(`/proxy-pool/${id}/activate`),
+  // Checks the stored entry (never an address from the request) and stores the result on it.
+  proxyPoolCheck: (id: number) => post<ProxyPoolEntry>(`/proxy-pool/${id}/check`),
 
   // ---- Vulnerability IM push ----
   // Channels are multi-instance resources (several bots of the same kind, each with its own
@@ -1529,9 +1639,9 @@ export const api = {
     post<{ items: { id: number; ok: boolean; error?: string }[] }>("/conversations/delete/batch", { ids }),
   // Incremental tail: steps after `since` (id ASC) — live poll + post-send fetch.
   conversationMessages: (id: number, since = 0) =>
-    get<{ items: Activity[]; cursor: number; running: boolean }>(`/conversations/${id}/messages?since=${since}`).then(
-      (r) => ({ items: arr(r.items), cursor: r.cursor ?? 0, running: !!r.running }),
-    ),
+    get<{ items: Activity[]; cursor: number; running: boolean; hasMore: boolean }>(
+      `/conversations/${id}/messages?since=${since}`,
+    ).then((r) => ({ items: arr(r.items), cursor: r.cursor ?? 0, running: !!r.running, hasMore: !!r.hasMore })),
   // Reverse pagination: the latest `limit` steps (before=0) or the page of older
   // steps ending before id `before`. hasMore = still-older steps exist.
   conversationHistory: (id: number, before = 0, limit = 200) => {
@@ -1724,6 +1834,8 @@ export const api = {
 
   // ---- intercept pending (ask) ----
   interceptPending: () => get<{ pending: InterceptPending[] }>("/intercept/pending").then((r) => arr(r.pending)),
+  // How many approvals wait, without their (large) contents.
+  interceptPendingCount: () => get<{ count: number }>("/intercept/pending/count").then((r) => r.count),
   interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
   interceptDecide: (id: number, decision: "allowed" | "denied", allowEgress = false) =>
     post<{ ok: boolean; egress_granted?: string[]; egress_error?: string }>(`/intercept/pending/${id}/decide`, {

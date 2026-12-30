@@ -124,6 +124,90 @@ func TestTaskLLMPinnedFailureNeverEscalates(t *testing.T) {
 	}
 }
 
+// A subscription as the stall escalation profile. Its failure falls back only to a
+// normal profile that is a subscription too, and only while nothing was delivered.
+// With a paid normal profile the run stays pinned, and a held login parks the task.
+func TestStallEscalationClaudeFailureNeverFallsBackToPaid(t *testing.T) {
+	t.Parallel()
+	hold := claudeHold(time.Now().Add(time.Hour))
+	local := pinnedTestErr{errors.New("claude-oauth: status 401: no usable Claude token")}
+	text := []llm.StreamEvent{{Type: llm.SETextDelta, Text: "partial"}}
+	for _, tc := range []struct {
+		name          string
+		err           error
+		events        []llm.StreamEvent
+		subscription  bool // the normal profile is claude-oauth
+		normal, waits int
+	}{
+		{"held, paid normal", hold, nil, false, 0, 1},
+		{"local fault, paid normal", local, nil, false, 0, 0},
+		{"held, subscription normal", hold, nil, true, 1, 0},
+		{"local fault, subscription normal", local, nil, true, 1, 0},
+		{"held after output, subscription normal", hold, text, true, 0, 1},
+	} {
+		for _, stream := range []bool{true, false} {
+			if !stream && tc.events != nil {
+				continue // a non-streaming call delivers nothing before it fails
+			}
+			esc := &stallEscalation{profileID: 99, normalID: 11, normalSubscription: tc.subscription}
+			ctx := context.WithValue(context.Background(), stallEscalationKey{}, esc)
+			escalated, normal := &scriptedLLMProvider{events: tc.events, err: tc.err}, &scriptedLLMProvider{}
+			waits := 0
+			hooks := taskLLMStreamHooks{
+				current: func(ctx context.Context) (taskLLMSelection, error) {
+					if e := stallEscalationFrom(ctx); e != nil {
+						return taskLLMSelection{sourceID: 99, healthProfileID: 99, provider: escalated, escalation: e}, nil
+					}
+					return taskLLMSelection{profileID: 11, sourceID: 11, healthProfileID: 11, provider: normal}, nil
+				},
+				exhaust: func(taskLLMSelection, error) (db.TaskLLMTransition, error) {
+					t.Errorf("%s: the chain moved", tc.name)
+					return db.TaskLLMTransition{}, nil
+				},
+				wait: func(taskLLMSelection, *agent.ClaudeQuotaError) { waits++ },
+			}
+			var err error
+			if stream {
+				_, err = collectTaskLLMStream(streamTaskLLM(ctx, "esc-7", llm.CompletionRequest{}, hooks))
+			} else {
+				_, _, _, err = completeTaskLLM(ctx, "esc-7", llm.CompletionRequest{}, hooks)
+			}
+			if escalated.calls != 1 || normal.calls != tc.normal || waits != tc.waits {
+				t.Fatalf("%s stream=%v: escalated=%d normal=%d waits=%d", tc.name, stream, escalated.calls, normal.calls, waits)
+			}
+			if (err == nil) != (tc.normal == 1) || err != nil && !llmpool.Pinned(err) || isTaskLLMQuotaBlocked(err) != (tc.waits == 1) {
+				t.Fatalf("%s stream=%v: err %v", tc.name, stream, err)
+			}
+		}
+	}
+}
+
+// A run whose escalation profile is on a login that is already held never leaves its
+// normal profile, so another task's usage limit cannot park this one.
+func TestStallEscalationSkipsHeldSubscription(t *testing.T) {
+	const token = "sk-ant-oat01-ESCALATION-TESTONLY"
+	l := newStallLab(t, nil)
+	id, err := l.s.m.pg.SaveProfile(&db.LLMProfile{Name: fmt.Sprintf("held-%d", time.Now().UnixNano()), Format: "claude-oauth", Model: "opus", APIKey: token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.s.m.pg.DeleteProfile(id) })
+	t.Setenv(EscalationLLMProfileEnv, "")
+	login := agent.ClaudeCredentialKey(token)
+	escalate := func() bool {
+		ctx := l.s.escalate(t.Context(), l.task, fmt.Sprint(id), false, "worker", 0, "test")
+		return stallEscalationFrom(ctx) != nil
+	}
+	if !escalate() {
+		t.Fatal("a usable subscription must take the escalated run")
+	}
+	agent.HoldClaudeSubscription(login, time.Now().Add(time.Hour), "five_hour")
+	t.Cleanup(func() { agent.ReleaseClaudeSubscription(login) })
+	if escalate() || l.task.llmWaiting() {
+		t.Fatal("a held subscription must leave the run on its normal profile")
+	}
+}
+
 // refusingProvider fails its first call with err after the given events, then
 // answers: the claude-oauth bridge after a refusal it could not retry in place,
 // whose next call for the same session runs on the refusal fallback model.
@@ -408,6 +492,46 @@ func TestClaudeSubscriptionWaitDefersGoalDecomposition(t *testing.T) {
 	}
 	if got := m.TaskStatus(task.ID); got == "failed" || !task.llmWaiting() {
 		t.Fatalf("still held: status %q waiting %v", got, task.llmWaiting())
+	}
+}
+
+// Restart with subscription waits under the heavy limit: a deferred bootstrap is
+// neither started nor queued, a waiting task leaves its slot to a runnable one, and
+// ending the waits puts both back in the queue.
+func TestRestoreKeepsSubscriptionWaitsOffTheSlots(t *testing.T) {
+	t.Setenv("ARTEX_HEAVY_TASK_CONCURRENCY", "1")
+	s, c, tasks := memoryAdmissionFixture(t, "heavy", "heavy", "heavy")
+	c.health = memoryHeavyHealth()
+	s.engine.SetAuthoritativeAgentResolver(func(task *Task) (*agent.Planner, *agent.Worker) {
+		if task.llmWaiting() {
+			return nil, nil
+		}
+		return &agent.Planner{}, &agent.Worker{}
+	})
+	t.Cleanup(func() { agent.ReleaseClaudeSubscription(waitLogin) })
+	s.skipGoalDecomposition(tasks[0])
+	s.skipGoalDecomposition(tasks[1])
+	until := time.Now().Add(time.Hour)
+	for _, i := range []int{0, 2} {
+		s.recordTaskLLMWait(tasks[i].ID, tasks[i], 0, claudeHold(until))
+	}
+	reloadMemoryTasks(s, tasks)
+	waiting, ready, deferred := s.m.ResolveTask(tasks[0].ID), s.m.ResolveTask(tasks[1].ID), s.m.ResolveTask(tasks[2].ID)
+	if !waiting.llmWaiting() || !s.deferredBootstrap(deferred) || s.engine.Started(deferred.ID) || deferred.lifecycleSnapshot().Queued {
+		t.Fatalf("restore: waiting=%v deferred=%v started=%v state=%+v", waiting.llmWaiting(), s.deferredBootstrap(deferred), s.engine.Started(deferred.ID), deferred.lifecycleSnapshot())
+	}
+	for range 3 { // one remote park per pass
+		s.reconcileConcurrency()
+	}
+	if s.occupiesConcurrencySlot(waiting) || s.occupiesConcurrencySlot(deferred) || !s.engine.Started(ready.ID) || ready.lifecycleSnapshot().Queued {
+		t.Fatalf("waiting tasks keep the slot: %+v %+v, ready %+v", waiting.lifecycleSnapshot(), deferred.lifecycleSnapshot(), ready.lifecycleSnapshot())
+	}
+	s.resumeDueLLMWaits(until.Add(time.Minute))
+	s.reconcileConcurrency()
+	for task, mode := range map[*Task]string{waiting: "resume", deferred: "bootstrap"} {
+		if st := task.lifecycleSnapshot(); task.llmWaiting() || !st.Queued || st.QueueMode != mode {
+			t.Fatalf("after the wait: waiting=%v state=%+v, want queued %s", task.llmWaiting(), st, mode)
+		}
 	}
 }
 

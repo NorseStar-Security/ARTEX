@@ -3,7 +3,7 @@
 
 export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
-export type TaskMode = "goal" | "coverage";
+export type TaskMode = "goal" | "coverage" | "ctf";
 export type CoverageProfile = "web_api" | "auth_access" | "recon_surface" | "android_apk";
 
 export interface Task {
@@ -15,6 +15,8 @@ export interface Task {
   pinned_at?: string | null;
   description: string;
   goal: string;
+  goal_truncated?: boolean; // task list only: goal is an excerpt ending in "…"; api.task has the full text
+  goal_hash?: string; // with goal_truncated: identifies the full goal
   status: TaskStatus;
   created_at: string;
   created_unix?: number; // created_at as unix seconds (run-duration calc)
@@ -44,7 +46,8 @@ export interface Task {
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // asset coverage feature switch (fixed at creation, on by default); false = do not compute/show coverage
-  task_mode?: TaskMode | string; // "goal" (default) or "coverage" (Active-SLAM frontier mode)
+  task_mode?: TaskMode | string; // "goal" (default), "coverage" (Active-SLAM frontier mode) or "ctf" (isolated lab)
+  worker_memory_profile?: "standard" | "heavy" | string; // immutable worker memory profile (standard default; heavy opt-in)
   coverage_profile?: string; // built-in coverage profile name when in coverage mode
   coverage_risk_classes?: string[]; // normalized risk classes tracked in coverage mode
   planning?: TaskPlanning; // planner recovery state; task detail only, absent without a planner_progress row
@@ -424,6 +427,7 @@ export interface TaskScopeRow {
   domain?: string;
   net?: string;
   value?: string;
+  port?: number; // 0/absent = any port; 1..65535 = exact port
   source: "auto" | "agent" | "manual" | "turbo";
   reason?: string;
   approved_by_operator: boolean;
@@ -435,6 +439,7 @@ export interface TaskScopeRow {
 export interface TaskEgressGrant {
   kind: "domain" | "cidr" | "exact_host";
   value: string;
+  port?: number; // 0/absent = any port; 1..65535 = exact port
 }
 
 export type CompanyScopeKind = "domain" | "ip" | "cidr" | "icp" | "keyword";
@@ -586,6 +591,10 @@ export interface Finding {
   id: string;
   finding_id?: string; // row id in the standalone findings table, the handle for status updates (may be missing for old in-task nodes)
   vulnclass: string;
+  cwe?: string; // canonical CWE ID when vulnclass matches the embedded CWE catalog
+  cvss_vector?: string; // canonical CVSS v3.1 base vector; absent when unscored
+  cvss_score?: number; // derived from cvss_vector server-side; never stored or client-set
+  cvss_rating?: string; // qualitative rating derived from cvss_score (none|low|medium|high|critical)
   name?: string; // vulnerability name; display falls back to vulnclass when empty
   severity: Severity;
   status: FindingStatus;
@@ -767,7 +776,7 @@ export interface LLMAuditProfile {
 }
 
 export interface LLMTransition {
-  mode: "automatic" | "manual" | "exhausted";
+  mode: "automatic" | "manual" | "exhausted" | "stall_escalation";
   reason: string;
   previous?: LLMAuditProfile;
   next?: LLMAuditProfile;
@@ -983,6 +992,7 @@ export interface TrafficExchange {
   id: string;
   ts: string;
   host: string;
+  task_id?: string;
   method: string;
   url: string;
   status: number;
@@ -1159,7 +1169,57 @@ export interface Settings {
   notify_assets_max_shown?: number; // asset names listed per finding, 0-50, default 3
   // Target noise profile; the stored setting wins over ARTEX_NOISE_PROFILE. Applies to the next request.
   noise_profile?: NoiseProfileName;
+  // Read only: the proxy pool entry the global proxy was activated from ({id, label}, never its address);
+  // null when the global proxy was set by hand or is empty. Saving global_proxy here deactivates the pool.
+  global_proxy_pool_entry?: { id: number; label: string } | null;
+  // Echo URL for the proxy pool health check (http/https). Masked when set, since a path or query can hold
+  // a token; sending the mask back keeps it, "" clears it (the check then tests reachability only).
+  proxy_check_url?: string;
+  proxy_check_url_set?: boolean;
+  // Read only: sandbox execution mode ("required" | "off" | "") and whether the
+  // sandbox runner reports ARTEX_EGRESS_UPSTREAM_PROXY configured (null/absent
+  // when sandbox is off or runner health is unavailable).
+  sandbox_mode?: string;
+  egress_upstream_proxy_configured?: boolean | null;
 }
+
+// How a change of the global proxy was applied (proxy pool activation, or a new address on the active entry).
+// saved is always true in a 200 answer; the other steps are best effort.
+export type ProxyApplyStep = "ok" | "failed" | "skipped";
+export type ProxyPoolApplied = {
+  saved: boolean;
+  recorder: ProxyApplyStep; // the recording proxy's upstream
+  browser_sync: ProxyApplyStep; // the browser MCP's --proxy-server; a running browser takes it on restart
+  agents: ProxyApplyStep; // agent rebuild, for capture-off Bash and WebFetch
+};
+
+// Result of POST /api/proxy-pool/{id}/check. error and note are fixed server text.
+export type ProxyCheckResult = {
+  ok: boolean;
+  mode: "echo" | "reachability";
+  handshake?: "tcp" | "tls" | "socks5" | "socks5_auth"; // reachability only
+  latency_ms: number;
+  egress_ip?: string; // echo only
+  error?: string;
+  note?: string;
+};
+
+// A proxy pool entry (#545). The address is never returned: address is the mask when one is stored.
+export type ProxyPoolEntry = {
+  id: number;
+  label: string;
+  address: string;
+  address_set: boolean;
+  enabled: boolean;
+  active: boolean;
+  egress_ip: string | null; // null: never learned (no echo URL, or never checked)
+  last_check_at: string | null;
+  last_check_ok: boolean | null;
+  created_at: string;
+  updated_at: string;
+  applied?: ProxyPoolApplied;
+  check?: ProxyCheckResult;
+};
 
 export type NoiseProfileName = "off" | "quiet" | "balanced" | "aggressive";
 
@@ -1617,6 +1677,8 @@ export interface InterceptPending {
   created_at: string;
   // Deterministic risk score, computed by the server when a pending row is read.
   risk?: InterceptRisk;
+  // Canonical command/code string derived server-side with Go struct decoding.
+  effective_command?: string;
 }
 
 export interface InterceptRisk {
@@ -1875,6 +1937,128 @@ export interface FindingTrafficDetail {
   binding: FindingTrafficBinding;
   request: EvidenceBodyPreview;
   response: EvidenceBodyPreview;
+}
+
+// ---- Proof-carrying PoC bundle & deterministic fix verification (#2597) ----
+export type PoCCompleteness = "executable" | "partial" | "narrative_only";
+
+export interface PoCParam {
+  name: string; // e.g. "ARTEX_POC_AUTH_HEADER"
+  kind: string; // header | cookie | query | body_field | path | token
+  header_name?: string;
+  field_name?: string;
+  scheme?: string;
+  encoding?: string;
+  required: boolean;
+  description: string;
+  step_indices?: number[];
+}
+
+export interface PoCHeader {
+  name: string;
+  value: string;
+  parameterized?: boolean;
+  param_name?: string;
+}
+
+export interface PoCAssertion {
+  status_code?: number;
+  content_type_prefix?: string;
+  location_prefix?: string;
+  body_contains?: string[];
+  body_not_contains?: string[];
+  min_response_bytes?: number;
+  baseline_body_bytes?: number;
+  max_body_delta_ratio?: number;
+}
+
+export interface PoCStep {
+  index: number;
+  binding_id: number;
+  source_traffic_id?: string;
+  role: string;
+  note?: string;
+  method: string;
+  scheme: string;
+  host: string;
+  port?: number;
+  path: string;
+  raw_target: string;
+  headers?: PoCHeader[];
+  body_text?: string;
+  body_base64?: string;
+  body_encoding?: string;
+  body_truncated?: boolean;
+  non_replayable?: boolean;
+  non_replayable_reasons?: string[];
+  weak_assertion?: boolean;
+  content_type?: string;
+  mutating: boolean;
+  expected: PoCAssertion;
+}
+
+export interface PoCBundle {
+  schema: string; // "artex.poc_bundle.v1"
+  finding_id: number;
+  title: string;
+  vuln_class?: string;
+  severity: string;
+  proof_basis?: string;
+  generated_at: string;
+  completeness: PoCCompleteness;
+  target_origin?: string;
+  warnings?: string[];
+  parameters?: PoCParam[];
+  steps: PoCStep[];
+}
+
+export interface PoCBundleResponse {
+  bundle: PoCBundle;
+  repro_py: string;
+  repro_sh: string;
+}
+
+export interface VerifyReplayRequest {
+  allow_mutating: boolean;
+  timeout_seconds?: number; // 1..60, default 15
+  headers?: Record<string, string>;
+  params?: Record<string, string>; // keys matching ^ARTEX_POC_[A-Z0-9_]+$
+}
+
+export type VerifyReplayVerdict = "reproduced" | "not_reproduced" | "inconclusive";
+
+export interface StepEvalResult {
+  index: number;
+  binding_id: number;
+  role: string;
+  method: string;
+  path: string;
+  passed: boolean;
+  weak_assertion?: boolean;
+  latency_ms: number;
+  expected_status?: number;
+  observed_status?: number;
+  expected_content_type?: string;
+  observed_content_type?: string;
+  expected_location_prefix?: string;
+  observed_location_matched?: boolean;
+  matched_markers?: string[];
+  missing_markers?: string[];
+  forbidden_markers_found?: string[];
+  expected_min_bytes?: number;
+  observed_bytes: number;
+  failure_reasons?: string[];
+  error?: string;
+}
+
+export interface VerifyReplayResponse {
+  finding_id: number;
+  verdict: VerifyReplayVerdict;
+  summary: string;
+  partial_traffic_sent?: boolean;
+  verified_at: string;
+  duration_ms: number;
+  steps: StepEvalResult[];
 }
 
 // Original execution selected from an approval, never submitted to the reviewer.
